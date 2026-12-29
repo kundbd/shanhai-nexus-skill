@@ -192,6 +192,202 @@ class MarketAnalysisAndPaginationTest(unittest.TestCase):
         self.assertEqual(full["fetched"], 250)
         self.assertEqual(full["total"], 250)
 
+    def test_1607_quotes_across_17_pages_complete_with_default_cap(self) -> None:
+        total_quotes = 1607
+
+        def fake_open(req: Any, timeout: float = 15.0) -> FakeResponse:
+            parsed = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(req.full_url).query))
+            page = int(parsed["page"])
+            limit = int(parsed["limit"])
+            start = (page - 1) * limit
+            count = min(limit, max(0, total_quotes - start))
+            data = [
+                {
+                    "id": start + i + 1,
+                    "category": "ai",
+                    "product": "ChatGPT",
+                    "tier": "Plus",
+                    "period": "月",
+                    "delivery": "topup",
+                    "price_cny": round(100.0 + (start + i) * 0.05, 2),
+                    "merchant": f"Shop {(start + i) % 363}",
+                    "merchant_url": f"https://shanhainexus.com/sites/shop-{(start + i) % 363}",
+                    "plan": "ChatGPT Plus 月付代充",
+                    "observed_at": "2026-12-29T00:00:00Z",
+                    "source_url": None,
+                    "reference_only": (start + i) % 2 == 0,
+                }
+                for i in range(count)
+            ]
+            return FakeResponse(
+                {"total": total_quotes, "page": page, "limit": limit, "data": data},
+                headers={"X-RateLimit-Limit": "30", "X-RateLimit-Remaining": str(max(1, 30 - page))},
+            )
+
+        client = sq.ShanhaiQuotesClient(api_key="snq_" + "C" * 43, opener=fake_open, sleep_fn=lambda _: None)
+        fetched = client.fetch_all_pages(
+            sq.build_query_params(category="ai", product="ChatGPT", tier="Plus", period="month", delivery="topup")
+        )
+        self.assertTrue(fetched["complete"])
+        self.assertEqual(fetched["total"], 1607)
+        self.assertEqual(fetched["fetched"], 1607)
+        self.assertEqual(fetched["pages_fetched"], 17)
+        self.assertEqual(fetched["total_pages"], 17)
+        self.assertEqual(fetched["requests_made"], 17)
+
+        stats = sq.compute_bucket_stats(fetched["data"], compare_price=125.0)
+        self.assertEqual(stats["valid_quotes"], 1607)
+        self.assertEqual(stats["merchant_count"], 363)
+        self.assertEqual(stats["statistics"]["min_cny"], 100.0)
+        self.assertEqual(stats["statistics"]["max_cny"], round(100.0 + 1606 * 0.05, 2))
+        self.assertIsNotNone(stats["statistics"]["q1_cny"])
+        self.assertIsNotNone(stats["statistics"]["q3_cny"])
+        self.assertIsNotNone(stats["comparison"])
+
+    def test_cross_page_duplicates_total_drift_and_unexpected_empty_page_mark_incomplete(self) -> None:
+        # Case 1: cross-page duplicate quote ID + total change between page 1 and page 2
+        def shifted_open(req: Any, timeout: float = 15.0) -> FakeResponse:
+            parsed = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(req.full_url).query))
+            page = int(parsed["page"])
+            if page == 1:
+                rows = [{"id": i, "price_cny": 100.0 + i, "merchant": f"M{i}", "merchant_url": f"https://shanhainexus.com/sites/m{i}"} for i in range(1, 101)]
+                return FakeResponse({"total": 120, "page": 1, "limit": 100, "data": rows})
+            # Page 2 repeats id=100 and reports changed total=121
+            rows = [{"id": 100, "price_cny": 200.0, "merchant": "M100", "merchant_url": "https://shanhainexus.com/sites/m100"}] + [
+                {"id": i, "price_cny": 100.0 + i, "merchant": f"M{i}", "merchant_url": f"https://shanhainexus.com/sites/m{i}"} for i in range(101, 121)
+            ]
+            return FakeResponse({"total": 121, "page": 2, "limit": 100, "data": rows})
+
+        client_shift = sq.ShanhaiQuotesClient(api_key="snq_" + "D" * 43, opener=shifted_open, sleep_fn=lambda _: None)
+        res_shift = client_shift.fetch_all_pages(sq.build_query_params(category="ai"), max_pages=5)
+        self.assertFalse(res_shift["complete"])
+        self.assertTrue(res_shift["total_changed"])
+        self.assertEqual(res_shift["duplicate_ids_skipped"], 1)
+        self.assertIn("total_changed_during_pagination", res_shift["incomplete_reasons"])
+        self.assertIn("duplicate_quote_ids_across_pages", res_shift["incomplete_reasons"])
+
+        # Case 2: unexpected empty page before reaching total
+        def empty_page_open(req: Any, timeout: float = 15.0) -> FakeResponse:
+            parsed = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(req.full_url).query))
+            page = int(parsed["page"])
+            if page == 1:
+                rows = [{"id": i, "price_cny": 100.0 + i, "merchant": f"M{i}", "merchant_url": f"https://shanhainexus.com/sites/m{i}"} for i in range(1, 101)]
+                return FakeResponse({"total": 150, "page": 1, "limit": 100, "data": rows})
+            return FakeResponse({"total": 150, "page": 2, "limit": 100, "data": []})
+
+        client_empty = sq.ShanhaiQuotesClient(api_key="snq_" + "D" * 43, opener=empty_page_open, sleep_fn=lambda _: None)
+        res_empty = client_empty.fetch_all_pages(sq.build_query_params(category="ai"), max_pages=5)
+        self.assertFalse(res_empty["complete"])
+        self.assertTrue(res_empty["unexpected_empty_page"])
+        self.assertIn("unexpected_empty_page", res_empty["incomplete_reasons"])
+
+    def test_proactive_rate_limit_pacing_when_remaining_zero(self) -> None:
+        slept: list[float] = []
+
+        def paced_open(req: Any, timeout: float = 15.0) -> FakeResponse:
+            parsed = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(req.full_url).query))
+            page = int(parsed["page"])
+            start = (page - 1) * 100
+            count = min(100, max(0, 150 - start))
+            rows = [{"id": start + i + 1, "price_cny": 100.0 + i, "merchant": f"M{i}", "merchant_url": f"https://shanhainexus.com/sites/m{i}"} for i in range(count)]
+            rem = "0" if page == 1 else "29"
+            return FakeResponse({"total": 150, "page": page, "limit": 100, "data": rows}, headers={"X-RateLimit-Limit": "30", "X-RateLimit-Remaining": rem})
+
+        # clock_fn returns 45.0s into the current minute -> waits ~15.5s before page 2
+        client = sq.ShanhaiQuotesClient(
+            api_key="snq_" + "E" * 43,
+            opener=paced_open,
+            sleep_fn=slept.append,
+            clock_fn=lambda: 120045.0,
+        )
+        res = client.fetch_all_pages(sq.build_query_params(category="ai"))
+        self.assertTrue(res["complete"])
+        self.assertEqual(len(slept), 1)
+        self.assertAlmostEqual(slept[0], 15.5, places=2)
+
+
+class DistinctMerchantsTest(unittest.TestCase):
+    def test_multi_sku_same_merchant_and_shared_domain_different_shops(self) -> None:
+        # Page 1 has 4 quotes:
+        # - Shop 101 has two SKUs (100 and 105) -> must deduplicate to 100 (asc) / 105 (desc)
+        # - Shop 202 shares the EXACT same platform domain (faka.example) with /shop/202 -> MUST stay distinct!
+        # - Shop 303 on another page via auto-pagination -> must be fetched to reach limit=3
+        all_rows = [
+            {
+                "id": 1, "category": "ai", "product": "ChatGPT", "tier": "Plus", "period": "月", "delivery": "topup",
+                "price_cny": 100.0, "merchant": "平台店铺101", "merchant_url": "https://shanhainexus.com/sites/faka-shop-101",
+                "plan": "SKU A", "observed_at": "2026-12-29", "source_url": "https://faka.example/shop/101/item/1", "reference_only": True,
+            },
+            {
+                "id": 2, "category": "ai", "product": "ChatGPT", "tier": "Plus", "period": "月", "delivery": "topup",
+                "price_cny": 105.0, "merchant": "平台店铺101", "merchant_url": "https://shanhainexus.com/sites/faka-shop-101",
+                "plan": "SKU B", "observed_at": "2026-12-29", "source_url": "https://faka.example/shop/101/item/2", "reference_only": False,
+            },
+            {
+                "id": 3, "category": "ai", "product": "ChatGPT", "tier": "Plus", "period": "月", "delivery": "topup",
+                "price_cny": 108.0, "merchant": "平台店铺202", "merchant_url": "https://shanhainexus.com/sites/faka-shop-202",
+                "plan": "SKU C", "observed_at": "2026-12-29", "source_url": "https://faka.example/shop/202/item/9", "reference_only": True,
+            },
+            {
+                "id": 4, "category": "ai", "product": "ChatGPT", "tier": "Plus", "period": "月", "delivery": "topup",
+                "price_cny": 115.0, "merchant": "独立商家303", "merchant_url": "https://shanhainexus.com/sites/shop-303",
+                "plan": "SKU D", "observed_at": "2026-12-29", "source_url": "https://shop303.example/buy", "reference_only": False,
+            },
+        ]
+
+        def fake_open(req: Any, timeout: float = 15.0) -> FakeResponse:
+            parsed = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(req.full_url).query))
+            page = int(parsed["page"])
+            sort = parsed.get("sort", "price_asc")
+            ordered = sorted(all_rows, key=lambda r: (r["price_cny"], r["id"]), reverse=(sort == "price_desc"))
+            # Simulate tiny 2-item server pages to force cross-page scanning!
+            page_size = 2
+            start = (page - 1) * page_size
+            return FakeResponse({"total": len(ordered), "page": page, "limit": page_size, "data": ordered[start : start + page_size]})
+
+        client = sq.ShanhaiQuotesClient(api_key="snq_" + "F" * 43, opener=fake_open, sleep_fn=lambda _: None)
+
+        # Price ascending: top 3 distinct merchants should be Shop 101 (100), Shop 202 (108), Shop 303 (115)
+        asc = client.fetch_distinct_merchants(
+            sq.build_query_params(category="ai", product="ChatGPT", tier="Plus", period="month", delivery="topup", sort="price_asc"),
+            target_limit=3,
+        )
+        self.assertEqual([r["merchant_url"] for r in asc["data"]], [
+            "https://shanhainexus.com/sites/faka-shop-101",
+            "https://shanhainexus.com/sites/faka-shop-202",
+            "https://shanhainexus.com/sites/shop-303",
+        ])
+        self.assertEqual(asc["data"][0]["price_cny"], 100.0)
+        self.assertEqual(asc["distinct_summary"]["total_quotes"], 4)
+        self.assertEqual(asc["distinct_summary"]["distinct_merchants_found"], 3)
+        self.assertEqual(asc["distinct_summary"]["returned_count"], 3)
+        self.assertEqual(asc["distinct_summary"]["pages_fetched"], 2)
+
+        # Price descending: Shop 101 must keep its HIGHEST quote (105.0), not 100.0
+        desc = client.fetch_distinct_merchants(
+            sq.build_query_params(category="ai", product="ChatGPT", tier="Plus", period="month", delivery="topup", sort="price_desc"),
+            target_limit=3,
+        )
+        by_url = {r["merchant_url"]: r["price_cny"] for r in desc["data"]}
+        self.assertEqual(by_url["https://shanhainexus.com/sites/faka-shop-101"], 105.0)
+        self.assertEqual(desc["data"][0]["price_cny"], 115.0)
+
+        # Requesting more merchants than exist (limit=5 when only 3 distinct merchants exist)
+        short = client.fetch_distinct_merchants(
+            sq.build_query_params(category="ai", product="ChatGPT", tier="Plus", period="month", delivery="topup", sort="price_asc"),
+            target_limit=5,
+        )
+        self.assertTrue(short["distinct_summary"]["exhausted"])
+        self.assertEqual(short["distinct_summary"]["distinct_merchants_found"], 3)
+        self.assertEqual(short["distinct_summary"]["returned_count"], 3)
+
+    def test_shared_domain_shop_path_preserved_even_without_merchant_url(self) -> None:
+        q_shop_101_a = {"id": 1, "merchant": "发卡铺", "merchant_url": None, "source_url": "https://faka.example/shop/101/item/1"}
+        q_shop_101_b = {"id": 2, "merchant": "发卡铺", "merchant_url": None, "source_url": "https://faka.example/shop/101/item/2"}
+        q_shop_202 = {"id": 3, "merchant": "发卡铺", "merchant_url": None, "source_url": "https://faka.example/shop/202/item/1"}
+        self.assertEqual(sq.merchant_identity_key(q_shop_101_a), sq.merchant_identity_key(q_shop_101_b))
+        self.assertNotEqual(sq.merchant_identity_key(q_shop_101_a), sq.merchant_identity_key(q_shop_202))
+
 
 class RelayCostEstimatorTest(unittest.TestCase):
     def test_strict_pairing_and_missing_unit_handling(self) -> None:

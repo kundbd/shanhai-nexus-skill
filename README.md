@@ -26,8 +26,8 @@
 
 ## 核心特性
 
-- **AI 订阅同口径比价**：支持 ChatGPT、Claude、Gemini、Grok、DeepSeek、Cursor 等站内已收录产品，按产品、订阅等级、周期与交付方式（代充 / 卡密 / 成品号 / 共享席位 / 官方订阅）严格分桶，避免混比误导。
-- **严谨的市场行情分析**：自动分页拉取数据并校验覆盖完整性，输出最低价、最高价、平均价、中位数、四分位区间（Q1–Q3）、有效报价数、去重商家数，以及指定报价与市场中位数的差异。若分页未完整覆盖，自动拒绝生成误导性全市场统计。
+- **AI 订阅同口径比价与商家去重**：支持 ChatGPT、Claude、Gemini、Grok、DeepSeek、Cursor 等站内已收录产品，按产品、订阅等级、周期与交付方式（代充 / 卡密 / 成品号 / 共享席位 / 官方订阅）严格分桶；支持 `--distinct-merchants` 按独立商家去重（保留价格升序最低有效报价或降序最高有效报价，且绝不因共享平台主域名而合并不同店铺）。
+- **严谨的市场行情分析**：根据 `total` 与分页大小动态计算页数（默认支持最高 25 页 / 2,500 条，可通过 `--max-pages` 调至最高 60 页），结合 `X-RateLimit-Remaining` 与 `Retry-After` 管理限频，并校验跨页重复 ID、`total` 变化与意外空页；仅在完整覆盖时输出最低价、最高价、平均价、中位数、四分位区间（Q1–Q3）、有效报价数、去重商家数及指定报价对比。
 - **API 中转月费估算**：按模型名称和每月输入/输出 Token 用量，严格区分「每百万输入 Token」与「每百万输出 Token」，仅对**同一商家、同一模型、同一计价方案**进行配对计算；缺失输入或输出单价时明确提示，绝不自行补全。
 - **商家与报价溯源**：展示商家名称、商品/套餐、人民币报价、观测时间、`reference_only` 第三方参考价标注、山海知序商家页链接与原始商品链接。
 - **零第三方依赖，跨平台**：纯 Python 3.10+ 标准库实现，兼容 Windows、Linux 和 macOS；独立 Skill 目录可直接复制安装；支持 `--demo` 离线模拟体验。
@@ -102,7 +102,7 @@ npx skills add kundbd/shanhai-nexus-skill --skill shanhai-nexus --agent codex --
 
 ### 方式二：下载 GitHub Release 标准 ZIP 安装（无需 Node.js）
 
-1. 前往 [Releases 页面](https://github.com/kundbd/shanhai-nexus-skill/releases) 下载 `shanhai-nexus-skill-v1.0.0.zip`。
+1. 前往 [Releases 页面](https://github.com/kundbd/shanhai-nexus-skill/releases) 下载最新版本的 `shanhai-nexus-skill-v*.zip`（例如 `shanhai-nexus-skill-v1.0.1.zip`）。
 2. 解压后得到 `shanhai-nexus/` 目录（内含 `SKILL.md`、`scripts/`、`references/`、`assets/`）。
 3. 将整个 `shanhai-nexus/` 文件夹放入对应智能体的 Skills 目录。
 
@@ -187,7 +187,7 @@ python skills/shanhai-nexus/scripts/shanhai_quotes.py check
 ## 隐私与安全
 
 - **仅从环境变量读取密钥**：脚本只读取本地 `SHANHAI_QUOTE_KEY`，不接受命令行明文传入 Key，不会将 Key 写入日志或任何文件，也不会向非 `https://shanhainexus.com/api/v1/quotes` 地址发送凭据。
-- **限频与温和重试**：遵守每分钟 30 次的限频策略，识别 `X-RateLimit-Remaining` 与 `Retry-After`，内置超时、分页硬上限（最多 20 页）与有限重试，不支持批量镜像或抓取数据库。
+- **限频与温和重试**：遵守每分钟 30 次的限频策略，识别 `X-RateLimit-Remaining` 与 `Retry-After`，内置超时、分页上限（默认 25 页，最高 60 页）与有限重试，不支持批量镜像或抓取数据库。
 - **防提示词注入**：将商家名称、商品标题和外部链接视为不可信外部数据；输出时对控制字符、表格分隔符与非 HTTP(S) 链接进行清洗。
 - **只读消费参考**：绝不自动下单、代付、登录第三方商家站点或接触支付凭据。
 

@@ -33,7 +33,7 @@ SERVICES_URL = "https://shanhainexus.com/services?group=all"
 
 ENV_KEY_NAME = "SHANHAI_QUOTE_KEY"
 KEY_PATTERN = re.compile(r"^snq_[A-Za-z0-9_-]{43}$")
-USER_AGENT = "shanhai-nexus-skill/1.0.0 (+https://github.com/kundbd/shanhai-nexus-skill)"
+USER_AGENT = "shanhai-nexus-skill/1.0.1 (+https://github.com/kundbd/shanhai-nexus-skill)"
 
 VALID_CATEGORIES = ("ai", "ai-relay", "vps", "payments", "airport", "vpn")
 CATEGORY_LABELS = {
@@ -124,10 +124,21 @@ VALID_SORTS = ("price_asc", "price_desc")
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_LIMIT = 20
 MAX_API_LIMIT = 100
-DEFAULT_MAX_PAGES = 10
-HARD_MAX_PAGES = 20
+DEFAULT_MAX_PAGES = 25
+HARD_MAX_PAGES = 60
 DEFAULT_MAX_RETRIES = 2
-DEFAULT_MAX_RETRY_WAIT = 10.0
+DEFAULT_MAX_RETRY_WAIT = 65.0
+
+INCOMPLETE_REASON_LABELS = {
+    "max_pages_exceeded": "匹配总页数超过当前 --max-pages 上限",
+    "request_interrupted": "分页拉取过程中发生限频或网络中断",
+    "total_changed_during_pagination": "分页拉取期间接口返回的 total 发生变化（报价快照已刷新）",
+    "duplicate_quote_ids_across_pages": "跨页检测到重复报价 ID（分页期间数据顺序发生漂移）",
+    "unexpected_empty_page": "在未达到 total 之前遇到意外空页",
+    "fetched_count_mismatch": "实际去重获取的报价条数与接口 total 不一致",
+}
+
+SHOP_PATH_PREFIX_RE = re.compile(r"^/(?:shop|store|merchant|services|s|sites)/[^/]+", re.IGNORECASE)
 
 DEMO_ASSET_PATH = Path(__file__).resolve().parent.parent / "assets" / "sample-quotes.json"
 
@@ -308,6 +319,58 @@ def safe_http_url(url: Any) -> str | None:
     return cleaned
 
 
+def normalize_url_identity(url: str, *, preserve_shop_prefix_only: bool = False) -> str:
+    """Normalize an HTTP(S) URL while preserving merchant/shop path segments (never bare-domain truncation)."""
+    parsed = urllib.parse.urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = re.sub(r"/{2,}", "/", parsed.path or "")
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    if preserve_shop_prefix_only and path:
+        match = SHOP_PATH_PREFIX_RE.match(path)
+        if match:
+            return f"{scheme}://{netloc}{match.group(0)}"
+    query = f"?{parsed.query}" if (parsed.query and not preserve_shop_prefix_only) else ""
+    return f"{scheme}://{netloc}{path}{query}"
+
+
+def merchant_identity_key(quote: dict[str, Any]) -> str:
+    """Return a stable unique merchant identifier without collapsing distinct shops on shared platforms."""
+    for id_field in ("merchant_id", "site_id", "merchant_slug"):
+        raw_id = quote.get(id_field)
+        if raw_id is not None and str(raw_id).strip():
+            return f"id:{normalize_nfkc(str(raw_id)).lower()}"
+
+    m_url = safe_http_url(quote.get("merchant_url"))
+    if m_url:
+        return f"merchant_url:{normalize_url_identity(m_url)}"
+
+    norm_name = normalize_nfkc(str(quote.get("merchant") or "")).lower()
+    s_url = safe_http_url(quote.get("source_url"))
+    if s_url:
+        # Preserve shop path (e.g. /shop/123) or full path; never deduplicate by bare domain alone.
+        shop_url = normalize_url_identity(s_url, preserve_shop_prefix_only=True)
+        return f"source:{norm_name}|{shop_url}"
+
+    if norm_name:
+        return f"name:{norm_name}"
+    return f"quote:{quote.get('id')}"
+
+
+def is_valid_price(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def validate_max_pages(max_pages: int) -> int:
+    if not isinstance(max_pages, int) or max_pages < 1 or max_pages > HARD_MAX_PAGES:
+        raise ShanhaiClientError(
+            "invalid_parameter",
+            f"--max-pages must be an integer between 1 and {HARD_MAX_PAGES}.",
+        )
+    return max_pages
+
+
 def format_cny(amount: float | None, *, high_precision: bool = False) -> str:
     if amount is None or not math.isfinite(amount):
         return "-"
@@ -455,6 +518,7 @@ class ShanhaiQuotesClient:
         api_url: str = API_URL,
         opener: Any = None,
         sleep_fn: Any = time.sleep,
+        clock_fn: Any = time.time,
         demo_path: Path = DEMO_ASSET_PATH,
     ) -> None:
         self.demo = demo
@@ -464,6 +528,7 @@ class ShanhaiQuotesClient:
         self.api_url = api_url
         self._opener = opener
         self._sleep = sleep_fn
+        self._clock = clock_fn
         self._demo_path = demo_path
         self._demo_rows: list[dict[str, Any]] | None = None
         self.last_rate_limit = RateLimitInfo()
@@ -576,51 +641,275 @@ class ShanhaiQuotesClient:
                     hint="请检查网络连接或稍后重试；也可使用 --demo 体验离线示例。",
                 ) from exc
 
+    def _pace_before_next_page(self) -> None:
+        """Proactively respect the 30 req/min rate window using X-RateLimit-Remaining."""
+        if self.demo:
+            return
+        remaining = self.last_rate_limit.remaining
+        if remaining is not None and remaining <= 0:
+            # Wait until the next 1-minute fixed window boundary (plus 0.5s buffer).
+            wait_seconds = max(1.0, 60.0 - (float(self._clock()) % 60.0) + 0.5)
+            if wait_seconds <= self.max_retry_wait:
+                self._sleep(wait_seconds)
+            else:
+                raise ShanhaiClientError(
+                    "rate_limited",
+                    f"Per-minute quota exhausted (X-RateLimit-Remaining=0). Next window in ~{math.ceil(wait_seconds)}s.",
+                    status=429,
+                    retry_after=math.ceil(wait_seconds),
+                    hint=f"已用完本分钟 30 次配额，请等待约 {math.ceil(wait_seconds)} 秒后重试。",
+                )
+
     def fetch_all_pages(
         self,
         base_params: dict[str, str],
         *,
         max_pages: int = DEFAULT_MAX_PAGES,
     ) -> dict[str, Any]:
-        """Fetch paginated results up to max_pages using limit=100, tracking completeness."""
-        capped_pages = max(1, min(int(max_pages), HARD_MAX_PAGES))
+        """Fetch paginated results dynamically up to max_pages using limit=100, verifying snapshot integrity."""
+        capped_pages = validate_max_pages(int(max_pages))
+        start_time = time.monotonic()
+        start_requests = self.requests_made
+
         params = dict(base_params)
         params["limit"] = str(MAX_API_LIMIT)
         params["page"] = "1"
 
         first = self.fetch_page(params)
-        total = int(first.get("total", 0))
-        items: list[dict[str, Any]] = list(first.get("data", []))
-        pages_fetched = 1
-        total_pages = max(1, math.ceil(total / MAX_API_LIMIT)) if total > 0 else 1
+        initial_total = int(first.get("total", 0))
+        latest_total = initial_total
+        reported_limit = first.get("limit")
+        page_size = int(reported_limit) if isinstance(reported_limit, int) and reported_limit >= 1 else MAX_API_LIMIT
+
+        unique_items: list[dict[str, Any]] = []
+        seen_ids: set[Any] = set()
+        duplicate_ids_skipped = 0
+        total_changed = False
+        unexpected_empty_page = False
         interrupted_error: dict[str, Any] | None = None
 
-        for page in range(2, min(total_pages, capped_pages) + 1):
-            if len(items) >= total:
+        def ingest(batch: list[dict[str, Any]]) -> None:
+            nonlocal duplicate_ids_skipped
+            for row in batch:
+                qid = row.get("id")
+                if qid is not None:
+                    if qid in seen_ids:
+                        duplicate_ids_skipped += 1
+                        continue
+                    seen_ids.add(qid)
+                unique_items.append(row)
+
+        first_batch = first.get("data", [])
+        if initial_total > 0 and not first_batch:
+            unexpected_empty_page = True
+        ingest(first_batch)
+
+        pages_fetched = 1
+        total_pages = max(1, math.ceil(latest_total / page_size)) if latest_total > 0 else 1
+
+        page = 2
+        while page <= min(total_pages, capped_pages) and not unexpected_empty_page:
+            if len(unique_items) >= latest_total and not total_changed:
                 break
             page_params = dict(params)
             page_params["page"] = str(page)
             try:
+                self._pace_before_next_page()
                 resp = self.fetch_page(page_params)
             except ShanhaiClientError as exc:
                 interrupted_error = exc.to_dict()["error"]
                 break
+
+            resp_total = int(resp.get("total", latest_total))
+            if resp_total != initial_total:
+                total_changed = True
+                latest_total = resp_total
+                total_pages = max(1, math.ceil(latest_total / page_size)) if latest_total > 0 else 1
+
             batch = resp.get("data", [])
             if not batch:
+                if len(unique_items) < latest_total:
+                    unexpected_empty_page = True
                 break
-            items.extend(batch)
-            pages_fetched += 1
 
-        complete = (len(items) >= total) and (interrupted_error is None)
+            ingest(batch)
+            pages_fetched += 1
+            page += 1
+
+        incomplete_reasons: list[str] = []
+        if interrupted_error is not None:
+            incomplete_reasons.append("request_interrupted")
+        if total_changed:
+            incomplete_reasons.append("total_changed_during_pagination")
+        if duplicate_ids_skipped > 0:
+            incomplete_reasons.append("duplicate_quote_ids_across_pages")
+        if unexpected_empty_page:
+            incomplete_reasons.append("unexpected_empty_page")
+        if total_pages > capped_pages:
+            incomplete_reasons.append("max_pages_exceeded")
+        if len(unique_items) != latest_total and not incomplete_reasons:
+            incomplete_reasons.append("fetched_count_mismatch")
+
+        complete = len(incomplete_reasons) == 0
         return {
-            "total": total,
-            "fetched": len(items),
+            "total": latest_total,
+            "initial_total": initial_total,
+            "page_size": page_size,
+            "fetched": len(unique_items),
             "pages_fetched": pages_fetched,
             "total_pages": total_pages,
             "max_pages": capped_pages,
+            "duplicate_ids_skipped": duplicate_ids_skipped,
+            "total_changed": total_changed,
+            "unexpected_empty_page": unexpected_empty_page,
+            "incomplete_reasons": incomplete_reasons,
             "complete": complete,
             "interrupted_error": interrupted_error,
-            "data": items,
+            "requests_made": self.requests_made - start_requests,
+            "elapsed_seconds": round(time.monotonic() - start_time, 3),
+            "data": unique_items,
+        }
+
+    def fetch_distinct_merchants(
+        self,
+        base_params: dict[str, str],
+        *,
+        target_page: int = 1,
+        target_limit: int = DEFAULT_LIMIT,
+        max_pages: int = DEFAULT_MAX_PAGES,
+    ) -> dict[str, Any]:
+        """Paginate as needed to return top distinct merchants per comparable bucket."""
+        capped_pages = validate_max_pages(int(max_pages))
+        start_time = time.monotonic()
+        start_requests = self.requests_made
+        sort_dir = base_params.get("sort", "price_asc")
+        needed_entries = target_page * target_limit
+
+        scan_params = dict(base_params)
+        scan_params["limit"] = str(MAX_API_LIMIT)
+        scan_params["page"] = "1"
+
+        first = self.fetch_page(scan_params)
+        initial_total = int(first.get("total", 0))
+        latest_total = initial_total
+        reported_limit = first.get("limit")
+        page_size = int(reported_limit) if isinstance(reported_limit, int) and reported_limit >= 1 else MAX_API_LIMIT
+        total_pages = max(1, math.ceil(latest_total / page_size)) if latest_total > 0 else 1
+
+        seen_quote_ids: set[Any] = set()
+        scanned_quotes = 0
+        duplicate_ids_skipped = 0
+        total_changed = False
+        unexpected_empty_page = False
+        interrupted_error: dict[str, Any] | None = None
+
+        # Deduplicate strictly per (comparable bucket, unique merchant identity).
+        best_by_key: dict[tuple[tuple[str, str, str, str, str], str], dict[str, Any]] = {}
+        ordered_keys: list[tuple[tuple[str, str, str, str, str], str]] = []
+        distinct_merchant_ids: set[str] = set()
+
+        def is_better(candidate: dict[str, Any], existing: dict[str, Any]) -> bool:
+            c_price = float(candidate["price_cny"])
+            e_price = float(existing["price_cny"])
+            if sort_dir == "price_desc":
+                return c_price > e_price
+            return c_price < e_price
+
+        def ingest(batch: list[dict[str, Any]]) -> None:
+            nonlocal scanned_quotes, duplicate_ids_skipped
+            for row in batch:
+                qid = row.get("id")
+                if qid is not None:
+                    if qid in seen_quote_ids:
+                        duplicate_ids_skipped += 1
+                        continue
+                    seen_quote_ids.add(qid)
+                scanned_quotes += 1
+                if not is_valid_price(row.get("price_cny")):
+                    continue
+                bucket = quote_bucket_key(row)
+                m_key = merchant_identity_key(row)
+                distinct_merchant_ids.add(m_key)
+                comp_key = (bucket, m_key)
+                if comp_key not in best_by_key:
+                    best_by_key[comp_key] = row
+                    ordered_keys.append(comp_key)
+                elif is_better(row, best_by_key[comp_key]):
+                    best_by_key[comp_key] = row
+
+        first_batch = first.get("data", [])
+        if initial_total > 0 and not first_batch:
+            unexpected_empty_page = True
+        ingest(first_batch)
+        pages_fetched = 1
+
+        page = 2
+        while (
+            len(ordered_keys) < needed_entries
+            and page <= min(total_pages, capped_pages)
+            and not unexpected_empty_page
+        ):
+            page_params = dict(scan_params)
+            page_params["page"] = str(page)
+            try:
+                self._pace_before_next_page()
+                resp = self.fetch_page(page_params)
+            except ShanhaiClientError as exc:
+                interrupted_error = exc.to_dict()["error"]
+                break
+
+            resp_total = int(resp.get("total", latest_total))
+            if resp_total != initial_total:
+                total_changed = True
+                latest_total = resp_total
+                total_pages = max(1, math.ceil(latest_total / page_size)) if latest_total > 0 else 1
+
+            batch = resp.get("data", [])
+            if not batch:
+                if scanned_quotes < latest_total:
+                    unexpected_empty_page = True
+                break
+
+            ingest(batch)
+            pages_fetched += 1
+            page += 1
+
+        selected = [best_by_key[k] for k in ordered_keys]
+        selected.sort(
+            key=lambda r: (float(r["price_cny"]), int(r.get("id") or 0)),
+            reverse=(sort_dir == "price_desc"),
+        )
+        offset = (target_page - 1) * target_limit
+        returned = selected[offset : offset + target_limit]
+        exhausted = (
+            interrupted_error is None
+            and (pages_fetched >= total_pages or scanned_quotes >= latest_total)
+        )
+
+        return {
+            "total": latest_total,
+            "page": target_page,
+            "limit": target_limit,
+            "data": returned,
+            "distinct_summary": {
+                "enabled": True,
+                "total_quotes": latest_total,
+                "scanned_quotes": scanned_quotes,
+                "distinct_merchants_found": len(distinct_merchant_ids),
+                "distinct_bucket_merchants_found": len(selected),
+                "returned_count": len(returned),
+                "requested_limit": target_limit,
+                "pages_fetched": pages_fetched,
+                "total_pages": total_pages,
+                "max_pages": capped_pages,
+                "exhausted": exhausted,
+                "duplicate_ids_skipped": duplicate_ids_skipped,
+                "total_changed": total_changed,
+                "unexpected_empty_page": unexpected_empty_page,
+                "interrupted_error": interrupted_error,
+                "requests_made": self.requests_made - start_requests,
+                "elapsed_seconds": round(time.monotonic() - start_time, 3),
+            },
         }
 
     @staticmethod
@@ -714,16 +1003,12 @@ def compute_bucket_stats(
     """Compute market price statistics for a single homogeneous bucket."""
     valid_quotes: list[dict[str, Any]] = []
     for q in quotes:
-        price = q.get("price_cny")
-        if isinstance(price, (int, float)) and math.isfinite(price) and price >= 0:
+        if is_valid_price(q.get("price_cny")):
             valid_quotes.append(q)
 
     valid_quotes.sort(key=lambda q: (float(q["price_cny"]), int(q.get("id") or 0)))
     prices = [float(q["price_cny"]) for q in valid_quotes]
-    merchants = {
-        str(q.get("merchant_url") or q.get("merchant") or f"id:{q.get('id')}")
-        for q in valid_quotes
-    }
+    merchants = {merchant_identity_key(q) for q in valid_quotes}
     reference_only_count = sum(1 for q in valid_quotes if q.get("reference_only") is True)
 
     if not prices:
@@ -813,13 +1098,12 @@ def estimate_relay_costs(
             non_token_quotes += 1
             continue
 
-        price = q.get("price_cny")
-        if not isinstance(price, (int, float)) or not math.isfinite(price) or price < 0:
+        if not is_valid_price(q.get("price_cny")):
             continue
 
         merchant_url = safe_http_url(q.get("merchant_url")) or ""
         merchant_name = str(q.get("merchant") or "未知商家")
-        merchant_key = merchant_url or merchant_name.lower()
+        merchant_key = merchant_identity_key(q)
         model_display = str(q.get("product") or q.get("plan") or "")
         model_key = normalize_model_key(model_display)
         scheme_plan = normalize_scheme_plan(q.get("plan"), q.get("product"))
@@ -963,10 +1247,37 @@ def render_compare_markdown(payload: dict[str, Any]) -> str:
 
     filters = payload["filters"]
     filter_summary = ", ".join(f"`{k}={v}`" for k, v in filters.items() if k not in ("page", "limit"))
-    lines.append(
-        f"- 筛选条件：{filter_summary or '全部公开报价'} | 匹配总数：**{payload['total']}** | "
-        f"当前展示：第 {payload['page']} 页（本页 {len(payload['data'])} 条，每页上限 {payload['limit']} 条）"
-    )
+    distinct = payload.get("distinct_merchants")
+    if distinct and distinct.get("enabled"):
+        mode_desc = "保留每家商家最高有效报价" if filters.get("sort") == "price_desc" else "保留每家商家最低有效报价"
+        lines.append(f"- 筛选条件：{filter_summary or '全部公开报价'} | 去重模式：**按独立商家去重**（{mode_desc}）")
+        lines.append(
+            f"- 数量统计：匹配报价总数 **{distinct['total_quotes']}** 条 | "
+            f"已扫描 **{distinct['scanned_quotes']}** 条（{distinct['pages_fetched']}/{distinct['total_pages']} 页） | "
+            f"扫描范围内独立商家数 **{distinct['distinct_merchants_found']}** 家 | "
+            f"实际返回 **{distinct['returned_count']}** 家（请求第 {payload['page']} 页，每页 {payload['limit']} 家）"
+        )
+        lines.append(
+            f"- 请求统计：共发送 **{distinct['requests_made']}** 次请求，耗时 **{distinct['elapsed_seconds']:.2f}s**"
+        )
+        if distinct["returned_count"] < distinct["requested_limit"]:
+            if distinct["exhausted"]:
+                lines.append(
+                    f"> **商家数量说明**：已扫描全部匹配报价，独立商家总数为 **{distinct['distinct_merchants_found']}** 家，"
+                    f"少于请求的 {distinct['requested_limit']} 家。"
+                )
+            else:
+                lines.append(
+                    f"> **扫描上限提醒**：受 `--max-pages={distinct['max_pages']}` 或中途请求中断限制，"
+                    f"当前仅返回 **{distinct['returned_count']}** 家独立商家。"
+                )
+                if distinct.get("interrupted_error"):
+                    lines.append(f"> 中断原因：{distinct['interrupted_error'].get('message')}")
+    else:
+        lines.append(
+            f"- 筛选条件：{filter_summary or '全部公开报价'} | 匹配报价总数：**{payload['total']}** 条 | "
+            f"当前展示：第 {payload['page']} 页（本页 {len(payload['data'])} 条报价，每页上限 {payload['limit']} 条）"
+        )
     lines.append("")
 
     if not payload["data"]:
@@ -1030,9 +1341,12 @@ def render_analyze_markdown(payload: dict[str, Any]) -> str:
     cov = payload["coverage"]
     lines.append(f"- 筛选条件：{filter_summary or '全部公开报价'}")
     lines.append(
-        f"- 数据覆盖：已获取 **{cov['fetched']} / {cov['total']}** 条（{cov['pages_fetched']}/{cov['total_pages']} 页，"
+        f"- 数据覆盖：API 返回总数 **{cov['total']}** 条 | 实际去重获取 **{cov['fetched']}** 条"
+        f"（{cov['pages_fetched']}/{cov['total_pages']} 页，上限 {cov['max_pages']} 页，"
         f"{'完整覆盖' if cov['complete'] else '未完整覆盖'}）"
     )
+    if "requests_made" in cov and "elapsed_seconds" in cov:
+        lines.append(f"- 请求统计：共发送 **{cov['requests_made']}** 次请求，耗时 **{cov['elapsed_seconds']:.2f}s**")
     lines.append("")
 
     if cov["total"] == 0:
@@ -1041,14 +1355,22 @@ def render_analyze_markdown(payload: dict[str, Any]) -> str:
         return "\n".join(lines)
 
     if not cov["complete"]:
+        reasons = [INCOMPLETE_REASON_LABELS.get(r, r) for r in cov.get("incomplete_reasons", [])]
+        reason_text = "；".join(reasons) if reasons else "未能完整获取全部有效分页"
         lines.append(
-            f"> **覆盖不完整警告**：总计 {cov['total']} 条报价，但当前仅拉取了前 {cov['fetched']} 条"
-            f"（受 `--max-pages={cov['max_pages']}` 上限或中途请求中断限制）。"
-            "由于接口按价格排序，不完整分页无法代表全市场分布，因此已跳过市场统计。"
+            f"> **覆盖不完整警告**：接口返回总计 {cov['total']} 条报价，实际去重获取 {cov['fetched']} 条（{reason_text}）。"
+            "为避免生成误导性的全市场分布统计，已跳过本次统计。"
         )
+        if cov.get("duplicate_ids_skipped"):
+            lines.append(f"> 跨页重复跳过：{cov['duplicate_ids_skipped']} 条。")
+        if cov.get("total_changed"):
+            lines.append(f"> 分页期间总数变化：首页 total={cov.get('initial_total')} -> 后续 total={cov['total']}。")
         if cov.get("interrupted_error"):
             lines.append(f"> 中断原因：{cov['interrupted_error'].get('message')}")
-        lines.append("> 请补充更精确的 `product`、`tier`、`period`、`delivery` 条件，或在合规范围内适当提高 `--max-pages` 后重试。")
+        lines.append(
+            f"> 建议：请补充更精确的 `product`、`tier`、`period`、`delivery` 条件，"
+            f"或在合法范围内调高 `--max-pages`（最高 {HARD_MAX_PAGES}）后重试。"
+        )
         lines.extend(render_source_footer(demo, RateLimitInfo(**payload["rate_limit"])))
         return "\n".join(lines)
 
@@ -1135,11 +1457,15 @@ def render_relay_markdown(payload: dict[str, Any]) -> str:
     )
     lines.append(
         f"- 数据覆盖：已拉取 **{cov['fetched']} / {cov['total']}** 条原始报价"
-        f"（{'完整覆盖' if cov['complete'] else '未完整覆盖'}） | "
+        f"（{cov['pages_fetched']}/{cov['total_pages']} 页，{'完整覆盖' if cov['complete'] else '未完整覆盖'}） | "
         f"成功配对方案：**{est['matched_schemes']}** 个 | 信息不全/待核对：**{est['incomplete_schemes']}** 个"
     )
+    if "requests_made" in cov and "elapsed_seconds" in cov:
+        lines.append(f"- 请求统计：共发送 **{cov['requests_made']}** 次请求，耗时 **{cov['elapsed_seconds']:.2f}s**")
     if not cov["complete"]:
-        lines.append("> **覆盖提醒**：原始报价分页未完全拉取，当前排序仅反映已获取分页内的商家方案。")
+        reasons = [INCOMPLETE_REASON_LABELS.get(r, r) for r in cov.get("incomplete_reasons", [])]
+        reason_text = f"（{'；'.join(reasons)}）" if reasons else ""
+        lines.append(f"> **覆盖提醒**：原始报价分页未完全拉取{reason_text}，当前排序仅反映已获取分页内的商家方案。")
     lines.append("")
 
     shown = est["estimates"][: payload["display_limit"]]
@@ -1240,7 +1566,18 @@ def handle_compare(args: argparse.Namespace, client: ShanhaiQuotesClient) -> dic
         page=args.page,
         limit=args.limit,
     )
-    resp = client.fetch_page(params)
+    if getattr(args, "distinct_merchants", False):
+        resp = client.fetch_distinct_merchants(
+            params,
+            target_page=args.page,
+            target_limit=args.limit,
+            max_pages=args.max_pages,
+        )
+        distinct_summary = resp["distinct_summary"]
+    else:
+        resp = client.fetch_page(params)
+        distinct_summary = {"enabled": False}
+
     payload = {
         "ok": True,
         "command": "compare",
@@ -1250,6 +1587,8 @@ def handle_compare(args: argparse.Namespace, client: ShanhaiQuotesClient) -> dic
         "total": resp["total"],
         "page": resp["page"],
         "limit": resp["limit"],
+        "returned_count": len(resp["data"]),
+        "distinct_merchants": distinct_summary,
         "rate_limit": client.last_rate_limit.to_dict(),
         "data": resp["data"],
     }
@@ -1306,12 +1645,20 @@ def handle_analyze(args: argparse.Namespace, client: ShanhaiQuotesClient) -> dic
         "filters": params,
         "coverage": {
             "total": fetched["total"],
+            "initial_total": fetched["initial_total"],
+            "page_size": fetched["page_size"],
             "fetched": fetched["fetched"],
             "pages_fetched": fetched["pages_fetched"],
             "total_pages": fetched["total_pages"],
             "max_pages": fetched["max_pages"],
+            "duplicate_ids_skipped": fetched["duplicate_ids_skipped"],
+            "total_changed": fetched["total_changed"],
+            "unexpected_empty_page": fetched["unexpected_empty_page"],
+            "incomplete_reasons": fetched["incomplete_reasons"],
             "complete": fetched["complete"],
             "interrupted_error": fetched["interrupted_error"],
+            "requests_made": fetched["requests_made"],
+            "elapsed_seconds": fetched["elapsed_seconds"],
         },
         "statistics_available": bool(fetched["complete"] and bucket_reports),
         "rate_limit": client.last_rate_limit.to_dict(),
@@ -1395,12 +1742,20 @@ def handle_relay_cost(args: argparse.Namespace, client: ShanhaiQuotesClient) -> 
         "display_limit": args.limit,
         "coverage": {
             "total": fetched["total"],
+            "initial_total": fetched["initial_total"],
+            "page_size": fetched["page_size"],
             "fetched": fetched["fetched"],
             "pages_fetched": fetched["pages_fetched"],
             "total_pages": fetched["total_pages"],
             "max_pages": fetched["max_pages"],
+            "duplicate_ids_skipped": fetched["duplicate_ids_skipped"],
+            "total_changed": fetched["total_changed"],
+            "unexpected_empty_page": fetched["unexpected_empty_page"],
+            "incomplete_reasons": fetched["incomplete_reasons"],
             "complete": fetched["complete"],
             "interrupted_error": fetched["interrupted_error"],
+            "requests_made": fetched["requests_made"],
+            "elapsed_seconds": fetched["elapsed_seconds"],
         },
         "rate_limit": client.last_rate_limit.to_dict(),
         "estimation": estimation,
@@ -1438,6 +1793,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--sort", choices=VALID_SORTS, default="price_asc")
     p_cmp.add_argument("--page", type=int, default=1)
     p_cmp.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    p_cmp.add_argument(
+        "--distinct-merchants",
+        action="store_true",
+        help="Deduplicate by unique merchant per comparable bucket (lowest price for price_asc, highest for price_desc).",
+    )
+    p_cmp.add_argument(
+        "--max-pages",
+        type=int,
+        default=DEFAULT_MAX_PAGES,
+        help=f"Max pages of 100 items to scan when --distinct-merchants is enabled (1-{HARD_MAX_PAGES}, default: {DEFAULT_MAX_PAGES}).",
+    )
     p_cmp.add_argument("--format", choices=("markdown", "json"), default="markdown")
     p_cmp.add_argument("--demo", action="store_true", help="Use bundled offline synthetic sample data.")
     p_cmp.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)

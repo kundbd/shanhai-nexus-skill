@@ -26,8 +26,8 @@
 
 ## Key Capabilities
 
-- **Apples-to-Apples AI Subscription Comparison**: Query ChatGPT, Claude, Gemini, Grok, DeepSeek, Cursor, and other cataloged AI products with strict separation across product, tier, billing period, and delivery method (`topup`, `code`, `account`, `seat`, `official`, `other`).
-- **Complete Market Analysis**: Paginates through matching results with completeness verification before computing min, max, mean, median, interquartile range (Q1–Q3), valid quote count, deduplicated merchant count, and how a target quote compares against the market. Refuses to emit misleading full-market statistics if pagination is incomplete.
+- **Apples-to-Apples AI Subscription Comparison & Merchant Deduplication**: Query ChatGPT, Claude, Gemini, Grok, DeepSeek, Cursor, and other cataloged AI products with strict separation across product, tier, billing period, and delivery method (`topup`, `code`, `account`, `seat`, `official`, `other`). Supports `--distinct-merchants` to return top N unique merchants (keeping each merchant's lowest valid quote for `price_asc` or highest for `price_desc`, without collapsing distinct shops sharing a storefront domain).
+- **Complete Market Analysis**: Dynamically computes page count from `total` and page size (default cap 25 pages / 2,500 quotes, configurable up to 60 pages via `--max-pages`), honors `X-RateLimit-Remaining` and `Retry-After`, and checks cross-page duplicate quote IDs, `total` drift, and unexpected empty pages before computing min, max, mean, median, interquartile range (Q1–Q3), valid quote count, deduplicated merchant count, and target quote comparison.
 - **API Relay Monthly Cost Estimator**: Estimates monthly bills for a model given monthly input and output token volumes. Strictly honors API-returned per-million input/output units and pairs rates **only** within the same merchant, model, and pricing scheme. Never fabricates missing prices.
 - **Merchant & Quote Provenance**: Displays merchant name, plan/item label, CNY price, observation timestamp, `reference_only` indicator, Shanhai Nexus merchant page link, and original storefront link (when available under regional rules).
 - **Zero Dependencies & Portable**: Implemented with Python 3.10+ standard library only (Windows, Linux, macOS). The `skills/shanhai-nexus/` directory is completely self-contained and includes an offline `--demo` mode with clearly labeled synthetic sample data.
@@ -98,7 +98,7 @@ npx skills add kundbd/shanhai-nexus-skill --skill shanhai-nexus --agent codex --
 
 ### Option 2: GitHub Release ZIP (No Node.js Required)
 
-1. Download `shanhai-nexus-skill-v1.0.0.zip` from [GitHub Releases](https://github.com/kundbd/shanhai-nexus-skill/releases).
+1. Download the latest `shanhai-nexus-skill-v*.zip` (e.g. `shanhai-nexus-skill-v1.0.1.zip`) from [GitHub Releases](https://github.com/kundbd/shanhai-nexus-skill/releases).
 2. Extract the archive to obtain the self-contained `shanhai-nexus/` folder.
 3. Place `shanhai-nexus/` into your agent's skills directory.
 
@@ -165,7 +165,7 @@ Both `--format markdown` (default) and `--format json` are supported.
 ## Security & Privacy
 
 - Reads `SHANHAI_QUOTE_KEY` solely from environment variables and sends Bearer auth only to `https://shanhainexus.com/api/v1/quotes`.
-- Enforces timeouts, hard pagination caps (max 20 pages), and bounded retries respecting `Retry-After`.
+- Enforces timeouts, pagination caps (default 25 pages, max 60 pages), and bounded retries respecting `X-RateLimit-Remaining` and `Retry-After`.
 - Treats merchant names, plan titles, and external URLs as untrusted data; sanitizes table output and permits only `http://` / `https://` links.
 - Strictly read-only: never performs purchases, payments, merchant logins, or database scraping.
 

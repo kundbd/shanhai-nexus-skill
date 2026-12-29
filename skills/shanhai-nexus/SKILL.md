@@ -17,7 +17,7 @@ compatibility: >-
   environment variable; --demo mode works offline without a key.
 metadata:
   author: kundbd
-  version: "1.0.0"
+  version: "1.0.1"
   homepage: "https://shanhainexus.com"
   repository: "https://github.com/kundbd/shanhai-nexus-skill"
 ---
@@ -59,6 +59,7 @@ python scripts/shanhai_quotes.py <subcommand> [options]
 
 2. **Compare / Search Quotes (`compare` or `search`)** — query quotes with filters:
    ```bash
+   # Top 5 distinct merchants (recommended when user asks for "top N cheapest merchants")
    python scripts/shanhai_quotes.py compare \
      --category ai \
      --product ChatGPT \
@@ -66,12 +67,15 @@ python scripts/shanhai_quotes.py <subcommand> [options]
      --period month \
      --delivery topup \
      --sort price_asc \
-     --limit 10
+     --limit 5 \
+     --distinct-merchants
    ```
    - Supported `--category`: `ai`, `ai-relay`, `vps`, `payments`, `airport`, `vpn`.
    - Supported `--delivery` (for `ai`): `topup` (代充), `account` (成品号), `code` (卡密), `seat` (共享席位), `official` (官方订阅), `other` (其他报价).
    - Supported `--period`: `month`, `year`, `每百万输入 Token`, `每百万输出 Token`, or exact value in catalog.
    - Supported `--sort`: `price_asc` (default), `price_desc`.
+   - `--distinct-merchants`: Deduplicates by unique merchant identity (`merchant_url` / full shop path; never collapses distinct storefronts sharing a platform domain) within each comparable bucket. Keeps the lowest valid quote for `price_asc` or highest valid quote for `price_desc`, auto-paginating up to `--max-pages` (default `25`, hard cap `60`) until enough distinct merchants are found or results are exhausted. **Always enable `--distinct-merchants` when the user asks for the cheapest/top N merchants/shops rather than raw listings.**
+   - Omit `--distinct-merchants` to inspect raw individual quote listings.
    - Add `--format json` for structured JSON output; add `--demo` to test offline with sample data.
 
 3. **Market Price Analysis (`analyze`)** — paginate through matching quotes and compute market statistics:
@@ -84,9 +88,9 @@ python scripts/shanhai_quotes.py <subcommand> [options]
      --delivery topup \
      --compare-price 125
    ```
-   - Always fetches with `limit=100` across pages up to `--max-pages` (default `10`, hard cap `20`).
+   - Dynamically calculates required pages from `total` and actual page size (`limit=100`), up to `--max-pages` (default `25` = 2,500 quotes; hard cap `60` = 6,000 quotes), while honoring `X-RateLimit-Remaining` and `Retry-After`.
    - Computes min, Q1, median, mean, Q3, max, valid quote count, deduplicated merchant count, and optional comparison against `--compare-price`.
-   - **Completeness guard**: If total quotes exceed fetched pages (`complete: false`), the script refuses to emit misleading full-market statistics and reports exact coverage. Narrow the filters before drawing market conclusions.
+   - **Completeness guard**: Verifies no `max_pages` truncation, no mid-pagination `total` drift, no cross-page duplicate quote IDs, and no unexpected empty pages. If `complete: false`, the script refuses to emit misleading full-market statistics and reports exact coverage and reasons.
    - **Bucket guard**: Never mixes different products, tiers, billing periods, or delivery methods into a single price distribution.
 
 4. **API Relay Monthly Cost Estimator (`relay-cost`)** — estimate monthly bills by input/output token volume:
@@ -107,7 +111,8 @@ python scripts/shanhai_quotes.py <subcommand> [options]
 When handling a user request:
 
 1. **Identify Intent**:
-   - Asking for offers / cheapest options / specific product quotes -> `compare`
+   - Asking for "cheapest N merchants/shops" (最便宜的前 N 家商家) -> `compare --distinct-merchants --limit N`
+   - Asking for raw item offers / multiple SKUs per shop -> `compare --limit N`
    - Asking "is ¥X reasonable?", "what is the market price / median / range?" -> `analyze` (pass `--compare-price X` when the user mentions a specific quote)
    - Asking to estimate API relay cost for a model and token usage -> `relay-cost`
 2. **Enforce Comparable Dimensions (AI Subscriptions)**:

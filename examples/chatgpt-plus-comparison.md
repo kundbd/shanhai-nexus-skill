@@ -4,7 +4,7 @@
 
 ## 自然语言提问
 
-> 「帮我查一下山海知序上 ChatGPT Plus 月付代充的公开报价，按价格从低到高排前 5 个，顺便给我商家详情和原商品链接。」
+> 「帮我查一下山海知序上 ChatGPT Plus 月付代充最便宜的前 5 家不同商家，顺便给我商家详情和原商品链接。」
 
 ## 对应命令
 
@@ -17,14 +17,18 @@ python skills/shanhai-nexus/scripts/shanhai_quotes.py compare \
   --delivery topup \
   --sort price_asc \
   --limit 5 \
+  --distinct-merchants \
   --demo
 ```
+
+> 如需查看按原始报价条目的排序（允许同一商家出现多个 SKU），去掉 `--distinct-merchants` 即可。
 
 ## 预期输出示例（离线演示样本）
 
 > **[离线演示数据 / Offline Demo Data]** 以下结果为内置脱敏模拟样本，仅用于功能演示，并非山海知序实时行情。
 
-- 筛选条件：`category=ai`, `product=ChatGPT`, `tier=Plus`, `period=month`, `delivery=topup`, `sort=price_asc` | 匹配总数：**5** | 当前展示：第 1 页（本页 5 条，每页上限 5 条）
+- 筛选条件：`category=ai`, `product=ChatGPT`, `tier=Plus`, `period=month`, `delivery=topup`, `sort=price_asc` | 去重模式：**按独立商家去重**（保留每家商家最低有效报价）
+- 数量统计：匹配报价总数 **5** 条 | 已扫描 **5** 条（1/1 页） | 扫描范围内独立商家数 **5** 家 | 实际返回 **5** 家（请求第 1 页，每页 5 家）
 
 | 商家 | 商品/套餐 | 交付方式 | 周期/单位 | 人民币报价 | 观测时间 | 备注 | 链接 |
 | --- | --- | --- | --- | ---: | --- | --- | --- |
